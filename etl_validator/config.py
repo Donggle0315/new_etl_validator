@@ -235,7 +235,17 @@ def _parse_db(name: str, raw: dict) -> DBConfig:
     known = {f for f in DBConfig.__dataclass_fields__} - {"name"}
     unknown = set(raw) - known
     if unknown:
-        raise ConfigError(f"[databases.{name}] 알 수 없는 항목: {', '.join(sorted(unknown))}")
+        msg = f"[databases.{name}] 알 수 없는 항목: {', '.join(sorted(unknown))}."
+        envish = [k for k in unknown if k.isupper()]
+        if envish:
+            k = envish[0]
+            msg += (f" {k}는 환경변수 이름이라 config.yaml에 적지 않습니다. "
+                    f"config.yaml에는 'password_env: {k}'만 두고, 비밀번호는 프로젝트 폴더의 "
+                    f".env 파일에 '{k}=비밀번호' 형식으로 적으세요. "
+                    f"(config.yaml에 직접 적으려면 password: '비밀번호' 처럼 작은따옴표로 감싸세요)")
+        else:
+            msg += f" 쓸 수 있는 항목: {', '.join(sorted(known))}"
+        raise ConfigError(msg)
     db = DBConfig(name=name, **raw)
     if db.url:
         db.url = os.path.expandvars(db.url)
