@@ -1,0 +1,317 @@
+"""설정 파일(YAML) 로딩과 인터페이스 스케줄 계산."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+class ConfigError(ValueError):
+    pass
+
+
+# ---------------------------------------------------------------- 스케줄
+@dataclass
+class Schedule:
+    """인터페이스 수행 시각.
+
+    times: 매일 정해진 시각 (["01:00", "13:30"])
+    every_minutes + start: start 시각부터 N분마다 (하루 단위로 반복)
+    weekdays: 수행 요일 (0=월 ... 6=일). 비우면 매일.
+    """
+
+    times: list[time] = field(default_factory=list)
+    every_minutes: int | None = None
+    start: time = time(0, 0)
+    weekdays: list[int] | None = None
+
+    def describe(self) -> str:
+        if self.every_minutes:
+            s = f"{self.start:%H:%M}부터 {self.every_minutes}분마다"
+        else:
+            s = "매일 " + ", ".join(f"{t:%H:%M}" for t in self.times)
+        if self.weekdays:
+            names = "월화수목금토일"
+            s += " (" + "".join(names[d] for d in self.weekdays) + ")"
+        return s
+
+    def slots_on(self, d: date) -> list[datetime]:
+        if self.weekdays and d.weekday() not in self.weekdays:
+            return []
+        if self.every_minutes:
+            out = []
+            cur = datetime.combine(d, self.start)
+            end = datetime.combine(d + timedelta(days=1), time(0, 0))
+            while cur < end:
+                out.append(cur)
+                cur += timedelta(minutes=self.every_minutes)
+            return out
+        return sorted(datetime.combine(d, t) for t in self.times)
+
+    def slots_between(self, start: datetime, end: datetime) -> list[datetime]:
+        """start < slot <= end 인 수행 시각."""
+        out: list[datetime] = []
+        d = start.date() - timedelta(days=1)
+        while d <= end.date():
+            out.extend(s for s in self.slots_on(d) if start < s <= end)
+            d += timedelta(days=1)
+        return sorted(out)
+
+
+def _parse_time(v: Any) -> time:
+    if isinstance(v, int):  # YAML이 01:00을 60(분)으로 읽는 경우 (sexagesimal)
+        return time(v // 60, v % 60)
+    s = str(v).strip()
+    try:
+        hh, mm = s.split(":")[:2]
+        return time(int(hh), int(mm))
+    except Exception as e:  # noqa: BLE001
+        raise ConfigError(f"시각 형식이 잘못되었습니다: {v!r} (예: '01:30')") from e
+
+
+_WEEKDAY = {"MON": 0, "TUE": 1, "WED": 2, "THU": 3, "FRI": 4, "SAT": 5, "SUN": 6,
+            "월": 0, "화": 1, "수": 2, "목": 3, "금": 4, "토": 5, "일": 6}
+
+
+def parse_schedule(raw: Any, table: str) -> Schedule:
+    if raw is None:
+        raise ConfigError(f"[{table}] schedule이 없습니다.")
+    if isinstance(raw, (str, int)):
+        raw = {"times": [raw]}
+    if isinstance(raw, list):
+        raw = {"times": raw}
+    sch = Schedule()
+    if raw.get("every_minutes"):
+        sch.every_minutes = int(raw["every_minutes"])
+        if sch.every_minutes <= 0:
+            raise ConfigError(f"[{table}] every_minutes는 1 이상이어야 합니다.")
+        sch.start = _parse_time(raw.get("start", "00:00"))
+    elif raw.get("times"):
+        sch.times = [_parse_time(t) for t in raw["times"]]
+    else:
+        raise ConfigError(f"[{table}] schedule에 times 또는 every_minutes가 필요합니다.")
+    if raw.get("weekdays"):
+        try:
+            sch.weekdays = sorted(
+                {_WEEKDAY[str(w).upper()] if not isinstance(w, int) else int(w) for w in raw["weekdays"]}
+            )
+        except KeyError as e:
+            raise ConfigError(f"[{table}] weekdays 값이 잘못되었습니다: {e}") from e
+    return sch
+
+
+# ---------------------------------------------------------------- 테이블
+@dataclass
+class ColumnRule:
+    name: str
+    type: str | None = None          # 기대 타입 (부분 일치, 예: NUMBER, VARCHAR2, DATE)
+    not_null: bool = False           # NULL이면 매핑 오류
+    allowed: list[Any] | None = None # 허용 값 목록
+    max_null_ratio: float | None = None  # 이 비율 넘게 NULL이면 경고 (0~1)
+
+
+@dataclass
+class SourceCompare:
+    """원천(송신) 쪽과 비교. sql은 대상 컬럼명으로 별칭을 붙여 반환해야 한다."""
+
+    db: str
+    sql: str
+    keys: list[str]
+    columns: list[str] | None = None  # 값 비교할 컬럼 (기본: sql 결과의 키 외 전체)
+    max_rows: int = 50000
+    max_diffs: int = 500
+    count_only: bool = False
+
+
+@dataclass
+class TableConfig:
+    name: str                       # 화면 표시 / 식별 이름
+    table: str                      # 실제 테이블 (SCHEMA.TABLE 가능)
+    db: str
+    schedule: Schedule
+    delay_minutes: int              # 수행 시각 + N분 뒤 조회
+    condition: str                  # :win_start, :win_end, :slot 사용 가능
+    window_start_offset: int = 0    # 구간 시작 = 수행시각 + offset(분), 음수 가능
+    min_rows: int = 1
+    max_rows: int | None = None
+    columns: list[ColumnRule] = field(default_factory=list)
+    check_schema: bool = True
+    source: SourceCompare | None = None
+    enabled: bool = True
+    description: str = ""
+    group: str = ""
+
+    def window(self, slot: datetime) -> tuple[datetime, datetime]:
+        return (slot + timedelta(minutes=self.window_start_offset),
+                slot + timedelta(minutes=self.delay_minutes))
+
+    def check_time(self, slot: datetime) -> datetime:
+        return slot + timedelta(minutes=self.delay_minutes)
+
+
+@dataclass
+class DBConfig:
+    name: str
+    url: str | None = None
+    dialect: str = "oracle"
+    host: str | None = None
+    port: int | None = None
+    service_name: str | None = None
+    sid: str | None = None
+    database: str | None = None
+    user: str | None = None
+    password: str | None = None
+    password_env: str | None = None
+    options: dict[str, Any] = field(default_factory=dict)
+
+    def resolved_password(self) -> str | None:
+        if self.password_env:
+            pw = os.environ.get(self.password_env)
+            if pw is not None:
+                return pw
+        return self.password
+
+
+@dataclass
+class AppConfig:
+    path: Path
+    databases: dict[str, DBConfig]
+    tables: list[TableConfig]
+    result_db: Path
+    oracle_client_lib: str | None = None
+    catchup_hours: float = 6
+    poll_seconds: int = 20
+    query_timeout_seconds: int = 300
+
+    def table(self, name: str) -> TableConfig:
+        for t in self.tables:
+            if t.name.upper() == name.upper():
+                return t
+        raise ConfigError(f"설정에 없는 테이블입니다: {name}")
+
+
+def _resolve(base: Path, p: str) -> Path:
+    q = Path(os.path.expandvars(os.path.expanduser(p)))
+    return q if q.is_absolute() else (base / q).resolve()
+
+
+def _parse_db(name: str, raw: dict) -> DBConfig:
+    if isinstance(raw, str):
+        raw = {"url": raw}
+    known = {f for f in DBConfig.__dataclass_fields__} - {"name"}
+    unknown = set(raw) - known
+    if unknown:
+        raise ConfigError(f"[databases.{name}] 알 수 없는 항목: {', '.join(sorted(unknown))}")
+    db = DBConfig(name=name, **raw)
+    if db.url:
+        db.url = os.path.expandvars(db.url)
+    elif not db.host and db.dialect != "sqlite":
+        raise ConfigError(f"[databases.{name}] url 또는 host가 필요합니다.")
+    return db
+
+
+def _parse_table(raw: dict, defaults: dict, dbs: dict, base: Path) -> TableConfig:
+    r = {**defaults, **raw}
+    name = r.get("name") or r.get("table")
+    if not name:
+        raise ConfigError("테이블 설정에 name(또는 table)이 없습니다.")
+    table = r.get("table") or name
+    db = r.get("db") or (next(iter(dbs)) if len(dbs) == 1 else None)
+    if db not in dbs:
+        raise ConfigError(f"[{name}] db '{db}'가 databases에 없습니다.")
+
+    if r.get("condition"):
+        cond = str(r["condition"])
+    elif r.get("date_column"):
+        c = r["date_column"]
+        cond = f"{c} >= :win_start AND {c} < :win_end"
+        if r.get("extra_condition"):
+            cond = f"({cond}) AND ({r['extra_condition']})"
+    else:
+        raise ConfigError(f"[{name}] date_column 또는 condition이 필요합니다.")
+
+    cols: list[ColumnRule] = []
+    raw_cols = r.get("columns") or {}
+    if isinstance(raw_cols, list):
+        raw_cols = {c if isinstance(c, str) else c["name"]: ({} if isinstance(c, str) else c) for c in raw_cols}
+    for cname, spec in raw_cols.items():
+        spec = dict(spec or {})
+        spec.pop("name", None)
+        if isinstance(spec.get("allowed"), str):
+            spec["allowed"] = [s.strip() for s in spec["allowed"].split(",")]
+        cols.append(ColumnRule(name=str(cname), **spec))
+
+    src = None
+    if r.get("source"):
+        s = dict(r["source"])
+        if s.get("db") not in dbs:
+            raise ConfigError(f"[{name}] source.db '{s.get('db')}'가 databases에 없습니다.")
+        if "sql_file" in s:
+            s["sql"] = _resolve(base, s.pop("sql_file")).read_text(encoding="utf-8")
+        keys = s.get("keys") or []
+        if isinstance(keys, str):
+            keys = [k.strip() for k in keys.split(",")]
+        s["keys"] = keys
+        if not s.get("count_only") and not keys:
+            raise ConfigError(f"[{name}] source.keys가 필요합니다 (건수만 비교하려면 count_only: true).")
+        src = SourceCompare(**s)
+
+    return TableConfig(
+        name=str(name),
+        table=str(table),
+        db=db,
+        schedule=parse_schedule(r.get("schedule"), name),
+        delay_minutes=int(r.get("delay_minutes", 30)),
+        condition=cond,
+        window_start_offset=int(r.get("window_start_offset", 0)),
+        min_rows=int(r.get("min_rows", 1)),
+        max_rows=int(r["max_rows"]) if r.get("max_rows") is not None else None,
+        columns=cols,
+        check_schema=bool(r.get("check_schema", True)),
+        source=src,
+        enabled=bool(r.get("enabled", True)),
+        description=str(r.get("description", "")),
+        group=str(r.get("group", "")),
+    )
+
+
+def load_config(path: str | os.PathLike) -> AppConfig:
+    p = Path(path).resolve()
+    if not p.exists():
+        raise ConfigError(f"설정 파일이 없습니다: {p}")
+    raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    base = p.parent
+
+    dbs = {n: _parse_db(n, v or {}) for n, v in (raw.get("databases") or {}).items()}
+    if not dbs:
+        raise ConfigError("databases가 비어 있습니다.")
+    for db in dbs.values():
+        if db.dialect == "sqlite" and db.database and not db.url:
+            db.url = "sqlite:///" + str(_resolve(base, db.database))
+
+    defaults = raw.get("defaults") or {}
+    table_raws = list(raw.get("tables") or [])
+    for tf in raw.get("table_files") or []:
+        data = yaml.safe_load(_resolve(base, tf).read_text(encoding="utf-8")) or []
+        table_raws.extend(data.get("tables", []) if isinstance(data, dict) else data)
+
+    tables = [_parse_table(t, defaults, dbs, base) for t in table_raws]
+    names = [t.name.upper() for t in tables]
+    dup = {n for n in names if names.count(n) > 1}
+    if dup:
+        raise ConfigError(f"테이블 이름이 중복되었습니다: {', '.join(sorted(dup))}")
+
+    return AppConfig(
+        path=p,
+        databases=dbs,
+        tables=tables,
+        result_db=_resolve(base, raw.get("result_db", "results/validator.db")),
+        oracle_client_lib=raw.get("oracle_client_lib"),
+        catchup_hours=float(raw.get("catchup_hours", 6)),
+        poll_seconds=int(raw.get("poll_seconds", 20)),
+        query_timeout_seconds=int(raw.get("query_timeout_seconds", 300)),
+    )

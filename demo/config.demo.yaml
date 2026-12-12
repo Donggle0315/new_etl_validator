@@ -1,0 +1,65 @@
+# 데모 설정 (SQLite). 실제 환경은 config/config.example.yaml 참고.
+databases:
+  target:                      # 내 시스템 (수신 DB)
+    dialect: sqlite
+    database: target.db
+  source:                      # 송신 쪽 원천 (선택: 원천과 비교할 때만)
+    dialect: sqlite
+    database: source.db
+
+result_db: results/validator.db
+catchup_hours: 24
+poll_seconds: 10
+
+defaults:
+  db: target
+  delay_minutes: 30
+
+tables:
+  - name: TB_ORDER_RCV
+    description: 주문 수신 (매시 정각)
+    group: 주문
+    schedule: {every_minutes: 60, start: "00:00"}
+    delay_minutes: 20          # 정각 수행 → 20분 뒤 조회
+    date_column: INTERFACE_DATE
+    min_rows: 1
+    columns:
+      ORDER_ID: {type: NUMBER, not_null: true}
+      CUST_NM:  {}                # 빈 값 허용 (원천과 다르면 원천 비교에서 잡힘)
+      ORD_AMT:  {type: NUMBER}
+      ORD_STAT: {allowed: ["01", "02", "03", "09"]}
+      ORD_DT:   {type: DATE}
+    source:
+      db: source
+      keys: [ORDER_ID]
+      sql: |
+        SELECT ORDER_ID, CUST_NAME AS CUST_NM, AMOUNT AS ORD_AMT, STATUS AS ORD_STAT, ORDER_DT AS ORD_DT
+          FROM SRC_ORDER
+         WHERE SEND_DT >= :slot AND SEND_DT < :win_end
+
+  - name: TB_CUSTOMER_RCV
+    description: 고객 정보 수신 (하루 4번)
+    group: 고객
+    schedule: {times: ["03:00", "09:00", "15:00", "21:00"]}
+    delay_minutes: 40
+    date_column: IF_DATE
+    extra_condition: IF_FLAG = 'Y'
+    columns:
+      CUST_ID: {not_null: true}
+      CUST_NM: {}
+      EMAIL:   {}                  # 빈 값 허용
+      GRADE:   {allowed: [A, B, C]}
+
+  - name: TB_STOCK_RCV
+    description: 재고 수신 (30분마다, 원천과 건수 비교)
+    group: 재고
+    schedule: {every_minutes: 30}
+    delay_minutes: 10
+    date_column: INTERFACE_DATE
+    columns:
+      ITEM_CD:   {not_null: true}
+      STOCK_QTY: {type: NUMBER}
+    source:
+      db: source
+      count_only: true
+      sql: SELECT * FROM SRC_STOCK WHERE SEND_DT >= :slot AND SEND_DT < :win_end

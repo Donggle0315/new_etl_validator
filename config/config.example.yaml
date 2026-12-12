@@ -1,0 +1,94 @@
+# 실제 환경 설정 예시. 복사해서 쓰세요:  copy config\config.example.yaml config\config.yaml
+#
+# 조회 구간(기본) = [수행 시각 + window_start_offset분, 수행 시각 + delay_minutes분)
+# 검증 시각       = 수행 시각 + delay_minutes분  (적재가 끝날 때까지 기다렸다가 조회)
+# 조건 SQL에서 쓸 수 있는 바인드 변수: :win_start, :win_end, :slot(수행 시각)
+
+databases:
+  target:                         # 내 시스템 = 신규 ETL이 적재하는 수신 DB
+    dialect: oracle
+    host: 10.0.0.10
+    port: 1521
+    service_name: MYSVC           # 또는 sid: ORCL
+    user: MY_APP
+    password_env: TARGET_DB_PW    # 비밀번호는 환경변수로 (set TARGET_DB_PW=...)
+  # source:                       # (선택) 송신 쪽 원천을 조회할 수 있으면 건수·값을 비교
+  #   dialect: oracle
+  #   host: 10.0.0.20
+  #   port: 1521
+  #   service_name: SRCSVC
+  #   user: READ_ONLY
+  #   password_env: SOURCE_DB_PW
+  # 다른 DB는 url로: url: "postgresql+psycopg2://user:pw@host:5432/db"
+
+# oracle_client_lib: C:\oracle\instantclient_19_20   # Oracle 11g 이하라 thin 모드가 안 되면
+result_db: ../results/validator.db
+catchup_hours: 6          # 스케줄러가 꺼져 있던 구간을 다시 켤 때 몇 시간 전까지 따라잡을지
+poll_seconds: 20
+query_timeout_seconds: 300
+
+defaults:                 # 모든 테이블에 공통 적용 (테이블에서 덮어쓰기 가능)
+  db: target
+  delay_minutes: 30
+  min_rows: 1
+
+# 테이블이 많으면 파일로 나눠서:  table_files: [tables/order.yaml, tables/master.yaml]
+
+tables:
+  # ── 1) 가장 단순한 형태: 정해진 시각에 수행, INTERFACE_DATE가 구간 안인 건수
+  - name: TB_ORDER_RCV
+    table: MY_APP.TB_ORDER_RCV
+    description: 주문 수신
+    group: 주문
+    schedule:
+      times: ["01:00", "13:00"]
+    delay_minutes: 40
+    date_column: INTERFACE_DATE
+
+  # ── 2) N분마다 수행 + 추가 조건 + 컬럼 매핑 검사
+  - name: TB_STOCK_RCV
+    group: 재고
+    schedule:
+      every_minutes: 30
+      start: "00:10"            # 00:10, 00:40, 01:10 ...
+      # weekdays: [MON, TUE, WED, THU, FRI]
+    delay_minutes: 15
+    date_column: IF_DATE
+    extra_condition: IF_FLAG = 'Y'
+    min_rows: 10
+    columns:
+      ITEM_CD:   {type: VARCHAR2, not_null: true}
+      WH_CD:     {allowed: [W01, W02, W03]}   # 빈 값은 허용, 값이 있으면 목록 안이어야 함
+      STOCK_QTY: {type: NUMBER}
+      REMARK:    {}                          # 빈 값은 정상 (NULL 건수만 참고로 표시)
+      # 빈 값을 규칙으로 걸고 싶을 때만:
+      #   not_null: true        → NULL이 1건이라도 있으면 FAIL (키 컬럼 등)
+      #   max_null_ratio: 0.9   → NULL이 90%를 넘으면 WARN
+
+  # ── 3) 조건을 직접 작성 (수행 전에 적재가 시작되는 경우 등)
+  - name: TB_CUSTOMER_RCV
+    schedule: {times: ["02:00"]}
+    delay_minutes: 60
+    window_start_offset: -10    # 수행 10분 전부터
+    condition: >
+      INTERFACE_DATE >= :win_start AND INTERFACE_DATE < :win_end
+      AND IF_STATUS IN ('I', 'U')
+    columns:
+      CUST_ID: {not_null: true}
+      CUST_NM: {}
+
+  # ── 4) 원천과 비교 (원천 DB를 조회할 수 있을 때)
+  #   sql은 원천 컬럼에 '대상 컬럼명'으로 별칭을 붙여 반환합니다 → 컬럼 매핑을 값으로 확인
+  # - name: TB_ORDER_ITEM_RCV
+  #   schedule: {every_minutes: 60}
+  #   delay_minutes: 20
+  #   date_column: INTERFACE_DATE
+  #   source:
+  #     db: source
+  #     keys: [ORDER_ID, LINE_NO]
+  #     max_rows: 50000          # 넘으면 건수만 비교
+  #     sql: |
+  #       SELECT ORD_NO AS ORDER_ID, LINE_SEQ AS LINE_NO, PROD_CD AS ITEM_CD, QTY AS ORD_QTY
+  #         FROM SRC.ORDER_ITEM
+  #        WHERE SEND_DT >= :slot AND SEND_DT < :win_end
+  #   # 건수만 비교하려면: count_only: true (keys 불필요)
