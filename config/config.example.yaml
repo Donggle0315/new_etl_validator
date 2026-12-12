@@ -11,7 +11,7 @@ databases:
     port: 1521
     service_name: MYSVC           # 또는 sid: ORCL
     user: MY_APP
-    password_env: TARGET_DB_PW    # 비밀번호는 환경변수로 (set TARGET_DB_PW=...)
+    password_env: TARGET_DB_PW    # 비밀번호는 프로젝트 폴더의 .env 파일에 TARGET_DB_PW=비밀번호 로 적습니다
   # source:                       # (선택) 송신 쪽 원천을 조회할 수 있으면 건수·값을 비교
   #   dialect: oracle
   #   host: 10.0.0.20
@@ -19,7 +19,8 @@ databases:
   #   service_name: SRCSVC
   #   user: READ_ONLY
   #   password_env: SOURCE_DB_PW
-  # 다른 DB는 url로: url: "postgresql+psycopg2://user:pw@host:5432/db"
+  # 다른 DB는 dialect: postgresql / mysql 등과 host·user·password_env로 지정합니다.
+  # url: 방식은 비밀번호에 @ : / # 가 있으면 깨지므로 쓰지 마세요.
 
 # oracle_client_lib: C:\oracle\instantclient_19_20   # Oracle 11g 이하라 thin 모드가 안 되면
 result_db: ../results/validator.db

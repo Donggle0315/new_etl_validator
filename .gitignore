@@ -6,3 +6,4 @@ demo/results/
 demo/*.db
 config/config.yaml
 .pytest_cache/
+.env

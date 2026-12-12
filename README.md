@@ -31,12 +31,27 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
 copy config\config.example.yaml config\config.yaml      :: 접속 정보와 테이블 작성
-set TARGET_DB_PW=비밀번호
+copy .env.example .env                                   :: DB 비밀번호 작성
 .venv\Scripts\python -m etl_validator check-conn         :: 접속 확인
 .venv\Scripts\python -m etl_validator list               :: 테이블·스케줄·다음 검증 시각
 .venv\Scripts\python -m etl_validator run --table TB_ORDER_RCV   :: 가장 최근 수행분 1회 검증
 run_dashboard.bat                                        :: 화면 (http://localhost:8501)
 ```
+
+### DB 비밀번호 (.env)
+
+프로젝트 폴더의 `.env` 파일에 비밀번호를 **그대로** 적습니다. 따옴표나 이스케이프는 필요 없습니다.
+
+```
+TARGET_DB_PW=my@pass#1
+SOURCE_DB_PW=src@pw
+```
+
+- 설정 파일의 `password_env: TARGET_DB_PW`가 이 값을 읽습니다. `@ : / # $ %`가 있어도 그대로 동작합니다.
+- 줄 끝 주석은 쓸 수 없습니다(`#`도 비밀번호로 읽음). 주석은 줄 맨 앞에 `#`로 씁니다.
+- 앞뒤에 공백이 있는 비밀번호만 `"  pw  "`처럼 따옴표로 감쌉니다.
+- 같은 이름의 환경변수가 이미 있으면 그 값을 씁니다.
+- `.env`는 `.gitignore`에 있어 GitHub에 올라가지 않습니다.
 
 화면의 **⏱️ 자동 검증** 탭에서 스케줄러를 켜면 대시보드를 닫아도 계속 돕니다
 (명령으로는 `python -m etl_validator schedule`).

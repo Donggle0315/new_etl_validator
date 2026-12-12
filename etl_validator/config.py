@@ -173,7 +173,37 @@ class DBConfig:
             pw = os.environ.get(self.password_env)
             if pw is not None:
                 return pw
+            if self.password is None:
+                raise ConfigError(
+                    f"[databases.{self.name}] 환경변수 {self.password_env}가 없습니다. "
+                    f".env 파일에 {self.password_env}=비밀번호 를 적거나 환경변수로 지정하세요.")
         return self.password
+
+
+def load_dotenv(path: Path) -> list[str]:
+    """.env 파일의 KEY=VALUE를 환경변수로 읽는다. 이미 있는 환경변수는 덮어쓰지 않는다.
+
+    값은 '=' 뒤를 그대로 쓴다 (@ : / # $ % 등 특수문자 그대로). 앞뒤를 같은 따옴표로
+    감쌌으면 따옴표만 벗긴다. 줄 끝 주석은 지원하지 않는다 (비밀번호의 #과 구분할 수 없음).
+    """
+    loaded = []
+    if not path.is_file():
+        return loaded
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        key, _, val = s.partition("=")
+        key = key.strip()
+        if key.lower().startswith("export "):
+            key = key[7:].strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+            val = val[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = val
+            loaded.append(key)
+    return loaded
 
 
 @dataclass
@@ -283,6 +313,9 @@ def load_config(path: str | os.PathLike) -> AppConfig:
     p = Path(path).resolve()
     if not p.exists():
         raise ConfigError(f"설정 파일이 없습니다: {p}")
+    # 설정 파일 폴더와 그 상위(프로젝트 폴더)의 .env를 읽는다
+    for env_dir in dict.fromkeys([p.parent, p.parent.parent]):
+        load_dotenv(env_dir / ".env")
     raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
     base = p.parent
 

@@ -130,3 +130,26 @@ def test_nulls_are_not_errors_by_default(env):
     assert r["status"] == "OK"
     nm = [c for c in r["checks"] if c["item"] == "NM" and c["category"] == "컬럼"][0]
     assert nm["rule"] == "NULL 건수(참고)" and nm["actual"].startswith("1건")
+
+
+def test_dotenv_password_with_special_chars(tmp_path, monkeypatch):
+    from etl_validator.config import load_config
+    from etl_validator.db import build_url
+
+    monkeypatch.delenv("T_PW", raising=False)
+    (tmp_path / ".env").write_text("# 주석\nT_PW=p@ss:w/rd#1$X%\n", encoding="utf-8")
+    (tmp_path / "c.yaml").write_text("""
+databases:
+  t: {dialect: oracle, host: h, port: 1521, service_name: SVC, user: U, password_env: T_PW}
+tables: []
+""", encoding="utf-8")
+    cfg = load_config(tmp_path / "c.yaml")
+    db = cfg.databases["t"]
+    assert db.resolved_password() == "p@ss:w/rd#1$X%"
+    url = build_url(db)
+    assert url.password == "p@ss:w/rd#1$X%" and url.host == "h"
+    monkeypatch.delenv("T_PW")
+    import pytest
+    from etl_validator.config import ConfigError
+    with pytest.raises(ConfigError):
+        db.resolved_password()
