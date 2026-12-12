@@ -72,9 +72,10 @@ def tick(cfg: AppConfig, store: Store, now: datetime | None = None) -> int:
 def run_forever(config_path: str) -> None:
     cfg = load_config(config_path)
     store = Store(cfg.result_db)
-    st = scheduler_status(store)
-    if st["alive"] and st["pid"] != os.getpid() and _pid_alive(st["pid"]):
-        log.warning("스케줄러가 이미 실행 중입니다 (pid %s). 종료합니다.", st["pid"])
+    lock = _acquire_lock(cfg.result_db.parent / "scheduler.lock")
+    if lock is None:
+        st = scheduler_status(store)
+        log.warning("다른 스케줄러가 이미 실행 중입니다 (pid %s). 이 프로세스는 종료합니다.", st["pid"] or "확인 중")
         return
     store.put("stop_requested", False)
     mtime = _files_sig(cfg)
@@ -113,22 +114,29 @@ def run_forever(config_path: str) -> None:
     store.put("stop_requested", False)
 
 
+def _acquire_lock(path: Path):
+    """스케줄러는 하나만 돌도록 OS 파일 잠금을 건다. 프로세스가 끝나면(강제 종료 포함) 자동으로 풀린다."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f  # 열어 둔 채로 유지해야 잠금이 유지된다
+
+
 def _files_sig(cfg: AppConfig) -> tuple:
     """설정 파일들(config.yaml, table_files, 화면 등록 파일)의 수정 시각."""
     return tuple((str(f), f.stat().st_mtime if f.exists() else None) for f in cfg.watch_files)
-
-
-def _pid_alive(pid: int | None) -> bool:
-    if not pid:
-        return False
-    if os.name == "nt":
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}"], capture_output=True, text=True).stdout
-        return str(pid) in out
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
 
 
 def spawn_background(config_path: str, log_dir: Path) -> int:

@@ -357,32 +357,70 @@ def tab_manual():
 
 
 # ===================================================================== 자동 검증
+def ensure_scheduler() -> dict:
+    """자동 검증이 켜져 있는데 스케줄러가 없으면 띄운다 (설치 직후·PC 재부팅 후 등).
+
+    방금 띄웠는데 살아나지 않으면 60초 동안 다시 띄우지 않고, 시작 로그를 보여 준다.
+    """
+    s = scheduler_status(store)
+    s["starting"] = s["failed"] = False
+    if s["alive"] or not s["auto_enabled"]:
+        return s
+    last = store.get("scheduler_spawned_at")
+    since = (datetime.now() - parse_ts(last)).total_seconds() if last else None
+    if since is None or since > 60:
+        spawn_background(ARGS.config, cfg.result_db.parent / "logs")
+        store.put("scheduler_spawned_at", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        s["starting"] = True
+    elif since < 20:
+        s["starting"] = True
+    else:
+        s["failed"] = True
+    return s
+
+
+def _console_tail(n: int = 15) -> str:
+    f = cfg.result_db.parent / "logs" / "scheduler_console.log"
+    try:
+        return "\n".join(f.read_text(encoding="utf-8", errors="replace").splitlines()[-n:])
+    except OSError:
+        return "(로그 파일이 없습니다)"
+
+
 def tab_auto():
     @st.fragment(run_every=10)
     def status_box():
-        s = scheduler_status(store)
+        s = ensure_scheduler()
         c = st.columns([1.3, 1.3, 1.3, 3])
         if s["alive"]:
             c[0].success(f"스케줄러 실행 중 (pid {s['pid']})")
+        elif s["starting"]:
+            c[0].info("스케줄러를 시작하는 중...")
+        elif not s["auto_enabled"]:
+            c[0].warning("자동 검증 꺼짐")
         else:
-            c[0].error("스케줄러 꺼짐")
+            c[0].error("스케줄러가 시작되지 않습니다")
         on = c[1].toggle("자동 검증 전체", value=s["auto_enabled"], key="a_on")
         if on != s["auto_enabled"]:
             store.put("auto_enabled", on)
-            if on and not s["alive"]:
-                spawn_background(ARGS.config, cfg.result_db.parent / "logs")
+            store.put("scheduler_spawned_at", None)
             st.rerun()
-        if not s["alive"]:
-            if c[2].button("스케줄러 시작"):
-                pid = spawn_background(ARGS.config, cfg.result_db.parent / "logs")
-                st.toast(f"스케줄러를 띄웠습니다 (pid {pid}). 몇 초 뒤 상태가 바뀝니다.")
-        else:
-            if c[2].button("스케줄러 종료"):
+        if s["alive"]:
+            if c[2].button("스케줄러 종료", help="자동 검증 전체를 끄고 스케줄러를 끝냅니다"):
+                store.put("auto_enabled", False)
                 store.put("stop_requested", True)
                 st.toast("종료를 요청했습니다. 진행 중인 검증을 마치고 끝납니다.")
+        elif s["failed"]:
+            if c[2].button("다시 시작"):
+                store.put("scheduler_spawned_at", None)
+                st.rerun()
         c[3].caption(f"마지막 응답: {s['at'] or '-'} · 로그: {cfg.result_db.parent / 'logs'}\n\n"
-                     "켜면 대시보드를 닫아도 스케줄러는 계속 돕니다. 수행 시각 + 대기 시간이 지나면 해당 구간을 조회합니다. "
-                     f"스케줄러가 꺼져 있던 구간은 최근 {cfg.catchup_hours:g}시간 안의 것만 다시 켤 때 따라잡습니다.")
+                     "자동 검증이 켜져 있으면 대시보드를 열 때 스케줄러가 없을 경우 자동으로 띄우며, "
+                     "대시보드를 닫아도 스케줄러는 계속 돕니다. "
+                     f"꺼져 있던 구간은 최근 {cfg.catchup_hours:g}시간 안의 것만 따라잡습니다.")
+        if s["failed"]:
+            st.error("스케줄러를 띄웠지만 바로 종료되었습니다. 아래 시작 로그의 오류를 확인하세요.")
+            st.code(_console_tail(), language="text")
     status_box()
 
     now = datetime.now()
@@ -455,6 +493,9 @@ def tab_config_detail():
 
 # ===================================================================== 레이아웃
 st.title("📥 ETL 수신 검증")
+_sched = ensure_scheduler()
+if _sched["failed"]:
+    st.error("자동 검증 스케줄러가 시작되지 않습니다. ‘⏱️ 자동 검증’ 탭에서 시작 로그를 확인하세요.")
 tabs = st.tabs(["📊 시간대별 현황", "🔍 실행 이력 · 상세", "▶️ 수동 검증", "⏱️ 자동 검증", "📝 테이블 관리"])
 with tabs[0]:
     tab_overview()
