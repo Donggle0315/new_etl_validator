@@ -153,3 +153,30 @@ tables: []
     from etl_validator.config import ConfigError
     with pytest.raises(ConfigError):
         db.resolved_password()
+
+
+def test_registry_save_override_delete(env):
+    from etl_validator.config import ConfigError, load_config
+    from etl_validator.registry import delete_table, save_table
+
+    cfg, _ = env
+    new = {"name": "T2", "table": "T", "db": "tgt", "schedule": {"times": ["13:00", "01:00"]},
+           "delay_minutes": 15, "condition": "INTERFACE_DATE >= :win_start AND NM IS NOT NULL", "min_rows": 0}
+    assert save_table(cfg, new) == "T2"
+    cfg2 = load_config(cfg.path)
+    t2 = cfg2.table("T2")
+    assert cfg2.table_origin["T2"] == "ui" and t2.delay_minutes == 15 and "NM IS NOT NULL" in t2.condition
+    assert [x.hour for x in t2.schedule.times] == [13, 1]
+    with pytest.raises(ConfigError):
+        save_table(cfg2, {**new, "name": "T"})  # config.yaml 테이블과 이름 충돌
+    # config.yaml 테이블을 화면에서 수정 → 우선 적용, 되돌리기
+    raw = dict(cfg2.table_raws["T"], delay_minutes=99)
+    save_table(cfg2, raw, old_name="T")
+    cfg3 = load_config(cfg.path)
+    assert cfg3.table("T").delay_minutes == 99 and cfg3.table_origin["T"] == "ui-override"
+    assert delete_table(cfg3, "T") == "restored"
+    assert delete_table(cfg3, "T2") == "deleted"
+    cfg4 = load_config(cfg.path)
+    assert cfg4.table("T").delay_minutes == 30 and [t.name for t in cfg4.tables] == ["T"]
+    with pytest.raises(ConfigError):
+        delete_table(cfg4, "T")  # config.yaml 테이블은 화면에서 삭제 불가

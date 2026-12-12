@@ -216,6 +216,11 @@ class AppConfig:
     catchup_hours: float = 6
     poll_seconds: int = 20
     query_timeout_seconds: int = 300
+    defaults: dict = field(default_factory=dict)
+    ui_tables_file: Path | None = None
+    table_raws: dict[str, dict] = field(default_factory=dict)     # 이름 → 원본 설정 (화면 편집용)
+    table_origin: dict[str, str] = field(default_factory=dict)    # 이름 → "config" / "ui" / "ui-override"
+    watch_files: list[Path] = field(default_factory=list)         # 바뀌면 스케줄러가 다시 읽을 파일
 
     def table(self, name: str) -> TableConfig:
         for t in self.tables:
@@ -252,6 +257,11 @@ def _parse_db(name: str, raw: dict) -> DBConfig:
     elif not db.host and db.dialect != "sqlite":
         raise ConfigError(f"[databases.{name}] url 또는 host가 필요합니다.")
     return db
+
+
+def parse_table(cfg: "AppConfig", raw: dict) -> TableConfig:
+    """화면에서 입력한 테이블 설정 검증용."""
+    return _parse_table(raw, cfg.defaults, cfg.databases, cfg.path.parent)
 
 
 def _parse_table(raw: dict, defaults: dict, dbs: dict, base: Path) -> TableConfig:
@@ -337,9 +347,12 @@ def load_config(path: str | os.PathLike) -> AppConfig:
             db.url = "sqlite:///" + str(_resolve(base, db.database))
 
     defaults = raw.get("defaults") or {}
+    watch = [p]
     table_raws = list(raw.get("tables") or [])
     for tf in raw.get("table_files") or []:
-        data = yaml.safe_load(_resolve(base, tf).read_text(encoding="utf-8")) or []
+        tfp = _resolve(base, tf)
+        watch.append(tfp)
+        data = yaml.safe_load(tfp.read_text(encoding="utf-8")) or []
         table_raws.extend(data.get("tables", []) if isinstance(data, dict) else data)
 
     tables = [_parse_table(t, defaults, dbs, base) for t in table_raws]
@@ -347,6 +360,31 @@ def load_config(path: str | os.PathLike) -> AppConfig:
     dup = {n for n in names if names.count(n) > 1}
     if dup:
         raise ConfigError(f"테이블 이름이 중복되었습니다: {', '.join(sorted(dup))}")
+    raws = {t.name: dict(r) for t, r in zip(tables, table_raws)}
+    origin = {t.name: "config" for t in tables}
+
+    # 화면(대시보드)에서 등록·수정한 테이블. 같은 이름이면 설정 파일보다 우선한다.
+    ui_file = _resolve(base, raw.get("ui_tables_file", "tables.ui.yaml"))
+    watch.append(ui_file)
+    if ui_file.exists():
+        ui_raws = yaml.safe_load(ui_file.read_text(encoding="utf-8")) or {}
+        ui_raws = ui_raws.get("tables", []) if isinstance(ui_raws, dict) else ui_raws
+        for r in ui_raws:
+            try:
+                t = _parse_table(r, defaults, dbs, base)
+            except ConfigError as e:
+                raise ConfigError(f"{ui_file.name}: {e}") from e
+            idx = next((i for i, x in enumerate(tables) if x.name.upper() == t.name.upper()), None)
+            if idx is None:
+                tables.append(t)
+                origin[t.name] = "ui"
+            else:
+                old = tables[idx].name
+                raws.pop(old, None)
+                origin.pop(old, None)
+                tables[idx] = t
+                origin[t.name] = "ui-override"
+            raws[t.name] = dict(r)
 
     return AppConfig(
         path=p,
@@ -357,4 +395,9 @@ def load_config(path: str | os.PathLike) -> AppConfig:
         catchup_hours=float(raw.get("catchup_hours", 6)),
         poll_seconds=int(raw.get("poll_seconds", 20)),
         query_timeout_seconds=int(raw.get("query_timeout_seconds", 300)),
+        defaults=defaults,
+        ui_tables_file=ui_file,
+        table_raws=raws,
+        table_origin=origin,
+        watch_files=watch,
     )

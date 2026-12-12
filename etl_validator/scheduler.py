@@ -77,7 +77,7 @@ def run_forever(config_path: str) -> None:
         log.warning("스케줄러가 이미 실행 중입니다 (pid %s). 종료합니다.", st["pid"])
         return
     store.put("stop_requested", False)
-    mtime = Path(config_path).stat().st_mtime
+    mtime = _files_sig(cfg)
     log.info("스케줄러 시작 (pid %s, 테이블 %d개)", os.getpid(), len(cfg.tables))
 
     stop = {"flag": False}
@@ -94,10 +94,10 @@ def run_forever(config_path: str) -> None:
             log.info("종료 요청을 받아 스케줄러를 끝냅니다.")
             break
         try:
-            m = Path(config_path).stat().st_mtime
+            m = _files_sig(cfg)
             if m != mtime:
                 cfg = load_config(config_path)
-                mtime = m
+                mtime = _files_sig(cfg)
                 log.info("설정 파일 변경을 반영했습니다 (테이블 %d개).", len(cfg.tables))
         except Exception as e:  # noqa: BLE001
             log.error("설정 파일 다시 읽기 실패 (이전 설정 유지): %s", e)
@@ -111,6 +111,11 @@ def run_forever(config_path: str) -> None:
             time.sleep(1)
     store.put("scheduler_heartbeat", None)
     store.put("stop_requested", False)
+
+
+def _files_sig(cfg: AppConfig) -> tuple:
+    """설정 파일들(config.yaml, table_files, 화면 등록 파일)의 수정 시각."""
+    return tuple((str(f), f.stat().st_mtime if f.exists() else None) for f in cfg.watch_files)
 
 
 def _pid_alive(pid: int | None) -> bool:

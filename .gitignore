@@ -7,3 +7,5 @@ demo/*.db
 config/config.yaml
 .pytest_cache/
 .env
+config/tables.ui.yaml
+demo/tables.ui.yaml

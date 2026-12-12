@@ -21,6 +21,9 @@ from etl_validator.config import ConfigError, load_config  # noqa: E402
 from etl_validator.scheduler import next_check, scheduler_status, spawn_background  # noqa: E402
 from etl_validator.store import Store, parse_ts  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import table_admin  # noqa: E402
+
 st.set_page_config(page_title="ETL 수신 검증", page_icon="📥", layout="wide")
 
 MARK = {"OK": "✅", "WARN": "⚠️", "FAIL": "❌", "ERROR": "💥"}
@@ -418,6 +421,12 @@ def tab_auto():
 
 # ===================================================================== 설정
 def tab_config():
+    table_admin.render(cfg)
+    with st.expander("설정 파일 · DB 접속 정보 · 테이블별 상세 설정"):
+        tab_config_detail()
+
+
+def tab_config_detail():
     st.caption(f"설정 파일: `{cfg.path}` · 결과 DB: `{cfg.result_db}` — 설정을 고치면 스케줄러는 자동으로 다시 읽고, "
                "이 화면은 새로고침하면 반영됩니다.")
     for name, db in cfg.databases.items():
@@ -446,7 +455,7 @@ def tab_config():
 
 # ===================================================================== 레이아웃
 st.title("📥 ETL 수신 검증")
-tabs = st.tabs(["📊 시간대별 현황", "🔍 실행 이력 · 상세", "▶️ 수동 검증", "⏱️ 자동 검증", "⚙️ 설정"])
+tabs = st.tabs(["📊 시간대별 현황", "🔍 실행 이력 · 상세", "▶️ 수동 검증", "⏱️ 자동 검증", "📝 테이블 관리"])
 with tabs[0]:
     tab_overview()
 with tabs[1]:
